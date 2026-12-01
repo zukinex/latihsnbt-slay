@@ -1,11 +1,12 @@
 // AI generation for the SLAY fork — through the server-side route
-// (src/app/api/generate-questions), which calls the Gemini Developer API
-// with the fork's own Google AI Studio key (GEMINI_API_KEY, server env).
-// The fork does NOT use Firebase AI Logic: that project enforces App
+// (src/app/api/generate-questions-groq), which calls the Groq API
+// with the fork's own free Groq key (GROQ_API_KEY, server env). The
+// fork does NOT use Firebase AI Logic: that project enforces App
 // Check (a non-browser call has no valid token, so every call 401s) and
 // shares its quota with the #BuildHybridAI original. The route is the
 // ONLY way this app calls any AI model; the key never reaches the
-// browser.
+// browser. (A Gemini route, /api/generate-questions, stays in the
+// codebase as an alternative transport; it is not the default.)
 //
 // What does NOT change: every generated question still passes the
 // deterministic validator (see validation.ts) before it reaches a
@@ -15,16 +16,16 @@
 // questions came from the bank, so the UI can say so honestly.
 //
 // Notes:
-// - The cloud model is CLOUD_MODEL (see gemini.ts), ThinkingLevel LOW
-//   on the API side — LOW keeps responses inside the 60s call timeout
-//   (verified live 2026-11-27: hydrogen answered in ~25s).
+// - The cloud model is GROQ_MODEL (see groq.ts): gpt-oss-20b, the best
+//   model measured live 2026-12-01 (3/5 valid, ~4s for 5 questions on
+//   the exact product prompt and validator) — see MODEL-TEST-RESULTS.md.
 // - The route serves every batch from the cloud, so the session
 //   inference source is always "IN_CLOUD" (never on-device). The
 //   on-device Nano path of the original is gone in this fork: Nano does
 //   not support Indonesian prompts, so it never served a question here.
 //   The UI badge ("(cloud)") is honest about that.
 
-import { CLOUD_MODEL } from "./gemini";
+import { GROQ_MODEL } from "./groq";
 import { t, type Language } from "./i18n";
 import { parseGeneratedQuestionsText, shuffle } from "./logic";
 import { applyCorrections, getCachedCorrections } from "./reports";
@@ -240,10 +241,10 @@ async function generateTextViaApiRoute(
 ): Promise<string> {
   let res: Response;
   try {
-    res = await fetch("/api/generate-questions", {
+    res = await fetch("/api/generate-questions-groq", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt, model: CLOUD_MODEL, schema }),
+      body: JSON.stringify({ prompt, model: GROQ_MODEL, schema }),
       signal,
     });
   } catch (error) {
@@ -288,13 +289,15 @@ export function aiFailureMessage(error: unknown, lang: Language = "id"): string 
   if (lang === "en") {
     return `Failed to call the Gemini API: ${error instanceof Error ? error.message : "unknown error"}`;
   }
-  return `Gagal memanggil Gemini API: ${error instanceof Error ? error.message : "error tidak diketahui"}`;
+  return `Gagal memanggil Groq API: ${error instanceof Error ? error.message : "error tidak diketahui"}`;
 }
 
 // The request schemas live in gemini.ts as plain JSON Schema
-// (QUESTION_JSON_SCHEMA / DRILL_PLAN_JSON_SCHEMA) — the route sends
-// them to the Gemini API. The response shape they enforce is exactly
-// what parseGeneratedQuestionsText and the validator expect.
+// (QUESTION_JSON_SCHEMA / DRILL_PLAN_JSON_SCHEMA) — the Gemini route
+// sends them to the Gemini API. The Groq route does not send a schema:
+// the product prompt itself carries the exact shape, and the Groq call
+// asks for a JSON object. The response shape the prompt requests is
+// exactly what parseGeneratedQuestionsText and the validator expect.
 
 /**
  * Combine the inference sources of the two generation batches into the
@@ -540,7 +543,7 @@ export async function generateQuestions(
   // verdict is refused here as well.
   for (const q of valid) {
     if (q.source === "ai") {
-      addVerified(q, { generator: CLOUD_MODEL, difficulty: "SNBT" });
+      addVerified(q, { generator: GROQ_MODEL, difficulty: "SNBT" });
     }
   }
   return {

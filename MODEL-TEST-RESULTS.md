@@ -187,3 +187,114 @@ the deployed Vercel app (direct Google latency, no test harness), before
 treating the 60s budget as sufficient for this transport. Total live
 generate calls used today: 6 (well inside the ~20/day hydrogen figure,
 secondary source).
+
+## 9. Run 3 — 3.5 / 3.6 / 3.7-flash via direct Gemini API (1 Dec 2026 ~23:30 WIB)
+
+**Test protocol:** same as Run 2 — the EXACT product prompt
+(`buildQuestionPrompt`, matematika, 5 soal, subtopics from `SUBTESTS`)
++ the EXACT response schema (`QUESTION_JSON_SCHEMA`), 60s per-attempt
+timeout, app retry policy (500/503 retried max 3x, backoff 2s/4s;
+timeout and 429 never retried), ~13s pacing between models, stop on
+429. Harness (persistent, survives VM restarts):
+`~/workspace/slay-harness/` — `call_model.py` (API call via vault key)
++ `score.mjs` (product parser + validator). Prompt captured from the
+product code via a temporary vitest test, deleted immediately after;
+`git status` unchanged by the harness run.
+
+**Result: NO valid-rate data again — no model returned a single question.**
+
+| Model | Calls | Outcome |
+|---|---|---|
+| `gemini-3.5-flash` (5 soal) | 3 attempts | 503 "high demand" ×3 (1.8s, 0.9s, 3.7s) |
+| `gemini-3.6-flash` (5 soal) | 3 attempts | 503 "high demand" ×2 (1.3s, 3.3s), then socket timeout (60.4s) |
+| `gemini-3.7-flash` (5 soal) | 3 attempts | 503 "high demand" ×3 (8.7s, 5.8s, 2.8s) |
+
+**Reading:** this is a service-wide overload window on the free tier,
+not a per-model verdict. Hydrogen (Run 2) plus 3.5/3.6/3.7-flash (Run
+3) all failed the same way tonight — 503 "high demand" or 60s
+timeouts — so no model can be ranked on question quality yet. One
+useful negative finding: none of the three 429'd, so their free-tier
+quota on this key is NONZERO (unlike neon's limit 0 in Run 2) — the
+blocker tonight is overload, not quota.
+
+**Default model: hydrogen stays.** No clear winner exists (no data),
+so `CLOUD_MODEL` remains `gemini-4-hydrogen` on the prior live
+evidence (27 Nov: ~33% valid, ~25s for 3 questions via Firebase). No
+code change was made and nothing was pushed in this run.
+
+**Total live generate calls today: 15** (Run 2: 6, Run 3: 9 — all
+failed before generating, so no successful generations consumed).
+**Next step:** re-test the four candidates (hydrogen, 3.5, 3.6,
+3.7-flash) in a non-overload window (e.g. morning WIB) before the SLAY
+deadline (8 Dec 05:00 WIB); if Gemini free tier stays overloaded,
+Groq is the next unblock path (user's "one by one" order: AI Studio
+first, then Groq).
+
+## 10. Run 4 — Groq models via direct Groq API (1 Dec 2026 ~23:45 WIB)
+
+**Test protocol:** same prompt + validator as Runs 2–3 — the EXACT
+product prompt (`buildQuestionPrompt`, matematika, 5 soal, subtopics
+from `SUBTESTS`), 60s per-attempt timeout, app retry policy (500/503
+retried max 3x, backoff 2s/4s; timeout and 429 never retried), ~13s
+pacing between models, stop on 429. Harness (persistent):
+`~/workspace/slay-harness/` — `call_groq.py` (Groq chat completions
+via the vault key, `custom.groq`) + `score.mjs` (product parser +
+validator). Two Groq-specific transport notes: the call asks for a
+JSON object (`response_format: json_object`); on a 400
+`json_validate_failed` it falls back once to plain-text mode (the
+product parser handles plain JSON text). `max_completion_tokens` is
+set to 8192 — without an explicit cap, Groq's default cut two models
+off mid-JSON in the first pass (see below).
+
+**Result: the first valid-rate data of the evening — all three Groq
+models answered.**
+
+| Model | Latency | Parsed | Valid | Invalid / inconclusive |
+|---|---|---|---|---|
+| `openai/gpt-oss-120b` | 6.0s (1st attempt, json mode) | 5 | **2/5 (40%)** | 1 invalid (key-explanation-mismatch); 2 inconclusive (correctness-unverifiable) |
+| `openai/gpt-oss-20b` | 3.6s (2nd attempt, plain text) | 5 | **3/5 (60%)** | 0 invalid; 2 inconclusive (correctness-unverifiable) |
+| `qwen/qwen3.8-27b` | 24.6s (1st attempt, json mode) | 4 | **0/4 (0%)** | 2 invalid (ambiguous-key, key-explanation-mismatch); 2 inconclusive (numeric-unverifiable, correctness-unverifiable) |
+
+**Details worth keeping:**
+
+- gpt-oss-20b first failed json_object mode (400
+  `json_validate_failed`, 4.4s), then answered in plain-text mode in
+  3.6s and scored 3/5. Its first pass (before the token cap) was also
+  truncated mid-JSON at 1,226 bytes — the 8192-token cap fixed that.
+- qwen returned only 4 questions (not 5) in 24.6s, and both invalids
+  are real quality failures, not transport artefacts — so qwen is
+  disqualified on quality, not on quota or overload.
+- No 429 appeared for any Groq model: free-tier quota is nonzero for
+  all three on this key.
+- Total live generate calls today: **22** (Run 2: 6, Run 3: 9, Run 4:
+  7 — the two truncated first passes plus five scored calls).
+
+**Decision: Groq becomes the default. `openai/gpt-oss-20b` is the new
+`GROQ_MODEL`** — 3/5 valid (60%) beats hydrogen's ~33% baseline and
+gpt-oss-120b's 2/5, at 3.6s, far inside the 60s per-attempt budget.
+Caveat, stated honestly: the samples are small (n=5 vs n=3 for the
+hydrogen baseline, different transport and day), so this is the best
+available evidence, not a statistical proof. What tips the decision
+is availability as well as rate: Gemini returned zero questions in 15
+calls tonight, while Groq answered every call in seconds. The Gemini
+route stays in the codebase as an alternative transport
+(`/api/generate-questions`, hydrogen); only the default switches.
+qwen is excluded from the Groq allowlist (0/4 valid).
+
+**What changed in the fork (pushed):** new `src/lib/groq.ts`
+(allowlist 20b + 120b, default 20b, chat-completions caller with the
+json→plain-text fallback and the 8192-token cap), new route
+`src/app/api/generate-questions-groq` (GET `{configured}` on
+`GROQ_API_KEY`, POST with the same guards as the Gemini route),
+`src/lib/ai.ts` + `src/app/page.tsx` now use the Groq route and
+`GROQ_MODEL`, `VERIFIED_BANK_GENERATORS` accepts the two gpt-oss
+names (so fresh valid Groq questions can enter the runtime bank),
+`.env.example` documents `GROQ_API_KEY`. The validator
+(`validation.ts`) is UNCHANGED — still the gate. Verified by 230 unit
+tests (incl. 11 new Groq route tests), `tsc --noEmit`, and `next
+build` — all green.
+
+**Vercel step the user must do:** import the repo and set
+`GROQ_API_KEY` (Production) alongside the existing `GEMINI_API_KEY`;
+the app runs in sample mode until the Groq key is present. The Gemini
+key stays as a spare for the alternative route.

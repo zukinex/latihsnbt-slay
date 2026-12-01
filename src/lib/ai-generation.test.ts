@@ -2,7 +2,7 @@
 // one regeneration for the shortfall only, Verified Bank fallback, soft
 // 90s batch budget, and student cancellation.
 //
-// The server route (/api/generate-questions) is mocked at the fetch
+// The server route (/api/generate-questions-groq) is mocked at the fetch
 // boundary (no network, no real model). The Verified Question Bank is
 // REAL (static audited seed + stubbed localStorage), so these tests
 // prove the whole fallback chain end-to-end.
@@ -139,7 +139,7 @@ describe("generateQuestions — validation gate and regeneration", () => {
     expect(set.generationFailed).toBe(false);
     expect(mockState.route).toHaveBeenCalledTimes(1);
     // The client sends the fork's default model and the questions schema.
-    expect(mockState.models[0]).toBe("gemini-4-hydrogen");
+    expect(mockState.models[0]).toBe("openai/gpt-oss-20b");
     expect(mockState.schemas[0]).toBe("questions");
     expect(stages).toEqual(["generating"]);
     // Fresh valid questions are persisted into the runtime bank.

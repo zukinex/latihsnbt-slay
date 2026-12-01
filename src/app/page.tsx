@@ -1,6 +1,6 @@
 // LatihSNBT — home → drill/tryout → results → drill plan → retest.
 // Client component: all AI calls go through the server-side route
-// (/api/generate-questions), which calls the Gemini API with the fork's
+// (/api/generate-questions-groq), which calls the Groq API with the fork's
 // own key; the browser never sees the key. Progress lives in
 // localStorage (guests, no login).
 "use client";
@@ -87,13 +87,13 @@ export default function Home() {
     document.documentElement.lang = lang;
   }, [lang]);
 
-  // AI mode is on only when the server route reports a Gemini key
-  // (GET /api/generate-questions). Until that check resolves, the app
+  // AI mode is on only when the server route reports a Groq key
+  // (GET /api/generate-questions-groq). Until that check resolves, the app
   // runs in sample mode — never the other way round.
   const [configured, setConfigured] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/generate-questions")
+    fetch("/api/generate-questions-groq")
       .then((r) => r.json())
       .then((d) => {
         if (!cancelled) {
