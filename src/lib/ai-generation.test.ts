@@ -18,10 +18,12 @@ const mockState = vi.hoisted(() => ({
 
 // The client sends the prompt, model and schema in the POST body; the
 // mock records them and returns whatever the test configured on
-// mockState.route (a Response-like object).
+// mockState.route (a Response-like object). The URL and init are
+// forwarded to the route mock so chain tests can answer per route
+// (Groq fails, Gemini answers) and respect the abort signal.
 vi.stubGlobal(
   "fetch",
-  async (_url: unknown, init?: { body?: string }) => {
+  async (url: unknown, init?: { body?: string; signal?: AbortSignal }) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as {
       prompt?: unknown;
       model?: unknown;
@@ -30,7 +32,7 @@ vi.stubGlobal(
     mockState.prompts.push(String(body.prompt ?? ""));
     mockState.models.push(String(body.model ?? ""));
     mockState.schemas.push(String(body.schema ?? ""));
-    return mockState.route();
+    return mockState.route(url, init);
   },
 );
 
@@ -116,6 +118,31 @@ function invalidMath(id: string): Record<string, unknown> {
   };
 }
 
+/**
+ * A fetch that never answers until its signal aborts — like a real
+ * fetch to a hung provider. Rejects with an AbortError on abort, the
+ * way fetch does, so the chain's deadline is what unblocks the call.
+ */
+function hangingRoute(signal?: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error("The operation was aborted.");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    signal?.addEventListener(
+      "abort",
+      () => {
+        const err = new Error("The operation was aborted.");
+        err.name = "AbortError";
+        reject(err);
+      },
+      { once: true },
+    );
+  });
+}
+
 beforeEach(() => {
   localStore.clear();
   mockState.route.mockReset();
@@ -186,10 +213,12 @@ describe("generateQuestions — validation gate and regeneration", () => {
 });
 
 describe("generateQuestions — transport failure and cancellation", () => {
-  it("fills from the bank on a 429 (no retry) and reports the failure", async () => {
+  it("fills from the bank when both legs 429 (Groq 429 → Gemini 429), no retry on either", async () => {
     // A 429 arrives as a resolved Response with ok: false (not a fetch
-    // rejection): the route keeps the upstream status, so the client
-    // treats it as never-retried, exactly as it treated the Firebase 429.
+    // rejection): the route keeps the upstream status. The chain tries
+    // Gemini after Groq's 429 — a different provider with its own quota,
+    // not a retry of the same call — and when Gemini 429s too, the bank
+    // fills in.
     mockState.route.mockResolvedValue({
       ok: false,
       status: 429,
@@ -202,8 +231,10 @@ describe("generateQuestions — transport failure and cancellation", () => {
     expect(set.fromBank).toBe(3);
     expect(set.generationFailed).toBe(true);
     expect(set.questions.every((q: Question) => q.id.startsWith("contoh-"))).toBe(true);
-    // A 429 is never retried: exactly one generation attempt.
-    expect(mockState.route).toHaveBeenCalledTimes(1);
+    // A 429 is never retried on the same leg: one Groq attempt, one
+    // Gemini attempt, then the bank.
+    expect(mockState.route).toHaveBeenCalledTimes(2);
+    expect(mockState.models).toEqual(["openai/gpt-oss-20b", "gemini-4-hydrogen"]);
   });
 
   it("fills from the bank when the AI output cannot be parsed", async () => {
@@ -350,5 +381,78 @@ describe("generateQuestions — cloud-only transport (SLAY fork)", () => {
     expect(set.inferenceSource).toBeNull();
     // The display rule agrees: a seed-only session shows no AI source.
     expect(sessionInferenceSource(set.questions, set.inferenceSource)).toBeNull();
+  });
+});
+
+describe("generateQuestions — Groq→Gemini fallback chain (20s total)", () => {
+  // One generation attempt tries Groq first, then Gemini with only the
+  // time left of a 20s chain deadline; if both fail, the Verified Bank
+  // fills in. The validator still gates everything the chain returns.
+  it("falls through to Gemini when Groq fails, and keeps Gemini's valid questions", async () => {
+    mockState.route.mockImplementation(async (url: unknown) => {
+      if (String(url).includes("generate-questions-groq")) {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: "[503 Service Unavailable] Groq is busy" }),
+        };
+      }
+      return routeResponse([validMath("ai-1", 1), validMath("ai-2", 2), validMath("ai-3", 3)]);
+    });
+    const set = await generateQuestions("matematika", 3, "tryout");
+    expect(set.questions).toHaveLength(3);
+    expect(set.questions.every((q: Question) => q.verified === true)).toBe(true);
+    expect(set.fromBank).toBe(0);
+    expect(set.generationFailed).toBe(false);
+    expect(set.inferenceSource).toBe("IN_CLOUD");
+    expect(mockState.route).toHaveBeenCalledTimes(2);
+    expect(mockState.models).toEqual(["openai/gpt-oss-20b", "gemini-4-hydrogen"]);
+  });
+
+  it("aborts a hanging Groq call at the chain deadline and falls to the bank", async () => {
+    mockState.route.mockImplementation(async (_url: unknown, init?: unknown) => {
+      const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+      return hangingRoute(signal);
+    });
+    const start = Date.now();
+    const set = await generateQuestions("matematika", 3, "tryout", undefined, {
+      chainTimeoutMs: 100,
+    });
+    const elapsed = Date.now() - start;
+    // The deadline (100ms), not the old 60s per-attempt timeout, ends it.
+    expect(elapsed).toBeLessThan(5000);
+    expect(set.questions).toHaveLength(3);
+    expect(set.fromBank).toBe(3);
+    expect(set.generationFailed).toBe(true);
+    // Groq hung until the deadline, so there was no time left for Gemini.
+    expect(mockState.route).toHaveBeenCalledTimes(1);
+    expect(mockState.models).toEqual(["openai/gpt-oss-20b"]);
+  });
+
+  it("gives Gemini only the time left: a hanging Gemini is aborted at the chain deadline", async () => {
+    mockState.route.mockImplementation(async (url: unknown, init?: unknown) => {
+      if (String(url).includes("generate-questions-groq")) {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: "[503 Service Unavailable] Groq is busy" }),
+        };
+      }
+      const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+      return hangingRoute(signal);
+    });
+    const start = Date.now();
+    const set = await generateQuestions("matematika", 3, "tryout", undefined, {
+      chainTimeoutMs: 150,
+    });
+    const elapsed = Date.now() - start;
+    // The chain waited out its deadline on Gemini, then fell to the bank.
+    expect(elapsed).toBeGreaterThanOrEqual(120);
+    expect(elapsed).toBeLessThan(5000);
+    expect(set.questions).toHaveLength(3);
+    expect(set.fromBank).toBe(3);
+    expect(set.generationFailed).toBe(true);
+    expect(mockState.route).toHaveBeenCalledTimes(2);
+    expect(mockState.models).toEqual(["openai/gpt-oss-20b", "gemini-4-hydrogen"]);
   });
 });

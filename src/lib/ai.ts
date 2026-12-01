@@ -1,12 +1,15 @@
-// AI generation for the SLAY fork — through the server-side route
-// (src/app/api/generate-questions-groq), which calls the Groq API
-// with the fork's own free Groq key (GROQ_API_KEY, server env). The
-// fork does NOT use Firebase AI Logic: that project enforces App
-// Check (a non-browser call has no valid token, so every call 401s) and
-// shares its quota with the #BuildHybridAI original. The route is the
-// ONLY way this app calls any AI model; the key never reaches the
-// browser. (A Gemini route, /api/generate-questions, stays in the
-// codebase as an alternative transport; it is not the default.)
+// AI generation for the SLAY fork — through the server-side routes,
+// with a Groq→Gemini fallback chain (see generateTextViaChain): a
+// question batch first tries the Groq route
+// (src/app/api/generate-questions-groq, the fork's own free Groq key
+// GROQ_API_KEY, server env); on any failure it tries the Gemini route
+// (src/app/api/generate-questions, GEMINI_API_KEY, hydrogen) with only
+// the time left of one 20s chain deadline; if both fail, the caller
+// falls back to the Verified Question Bank. The fork does NOT use
+// Firebase AI Logic: that project enforces App Check (a non-browser
+// call has no valid token, so every call 401s) and shares its quota
+// with the #BuildHybridAI original. The routes are the ONLY way this
+// app calls any AI model; the keys never reach the browser.
 //
 // What does NOT change: every generated question still passes the
 // deterministic validator (see validation.ts) before it reaches a
@@ -25,6 +28,7 @@
 //   not support Indonesian prompts, so it never served a question here.
 //   The UI badge ("(cloud)") is honest about that.
 
+import { CLOUD_MODEL } from "./gemini";
 import { GROQ_MODEL } from "./groq";
 import { t, type Language } from "./i18n";
 import { parseGeneratedQuestionsText, shuffle } from "./logic";
@@ -106,6 +110,23 @@ export const AI_CALL_TIMEOUT_MS = 60_000;
  * Soft: a backoff sleep (max 4s) may overshoot the budget slightly.
  */
 export const AI_BATCH_BUDGET_MS = 90_000;
+
+/**
+ * Total deadline for one Groq→Gemini chain attempt (user decision
+ * 2026-12-01): 20 seconds for both legs combined, measured from the
+ * attempt's start. Groq runs first; Gemini gets only the time left of
+ * the 20s. If both legs fail — or the deadline fires — the caller falls
+ * back to the Verified Question Bank, exactly as before.
+ *
+ * Honest caveat: a healthy Gemini needs ~25s for 3 questions (27 Nov,
+ * via Firebase), so in the ~15s window left after a fast Groq failure
+ * it rarely answers; in practice the chain is Groq plus the bank, with
+ * a narrow Gemini window. The deadline is per generation batch (first
+ * batch and the one regeneration each get their own 20s), so the worst
+ * case for one generateQuestions call is 40s of AI time, still inside
+ * the 90s batch budget.
+ */
+export const AI_CHAIN_TIMEOUT_MS = 20_000;
 
 /**
  * True when the error is an HTTP 500/503 from the AI backend (transient
@@ -225,30 +246,33 @@ export async function callAiWithRetry<T>(
 }
 
 /**
- * Call the server-side generation route with a prompt and return the
- * model's raw JSON text. The route calls the Gemini API with the fork's
- * own key (server env); the browser never sees the key. The route's
- * error message keeps the upstream "[status ...]" prefix, so the retry
- * policy in callAiWithRetry still tells a retryable 500/503 from a
- * never-retried 429/400/403. A non-JSON or empty reply is a format
- * error, not a success.
+ * Call one server-side generation route with a prompt and return the
+ * model's raw JSON text. The route calls its provider API with the
+ * fork's own key (server env); the browser never sees the key. The
+ * route's error message keeps the upstream "[status ...]" prefix, so a
+ * caller can tell a retryable 500/503 from a never-retried 429/400/403.
+ * A non-JSON or empty reply is a format error, not a success. The
+ * `signal` is forwarded to fetch, so an abort (chain deadline, batch
+ * budget, student cancel) rejects the call with an AbortError.
  */
 async function generateTextViaApiRoute(
   prompt: string,
   schema: "questions" | "plan",
   signal: AbortSignal,
   lang: Language,
+  route: "/api/generate-questions" | "/api/generate-questions-groq",
+  model: string,
 ): Promise<string> {
   let res: Response;
   try {
-    res = await fetch("/api/generate-questions-groq", {
+    res = await fetch(route, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt, model: GROQ_MODEL, schema }),
+      body: JSON.stringify({ prompt, model, schema }),
       signal,
     });
   } catch (error) {
-    // A fetch abort surfaces here as an AbortError; let callAiWithRetry
+    // A fetch abort surfaces here as an AbortError; let the caller
     // classify it (timeout / outer abort) instead of relabelling it.
     if (error instanceof Error && error.name === "AbortError") throw error;
     throw new AiError(t(lang, "ai.badFormat"));
@@ -272,6 +296,87 @@ async function generateTextViaApiRoute(
     throw new AiError(t(lang, "ai.badFormat"));
   }
   return text;
+}
+
+/**
+ * One generation attempt through the Groq→Gemini fallback chain.
+ *
+ * Leg 1 — Groq (default, gpt-oss-20b). On ANY failure (HTTP error,
+ * timeout, network error, bad format) the chain moves to leg 2.
+ * Leg 2 — Gemini (hydrogen) with only the time left of one
+ * `chainTimeoutMs` deadline measured from this attempt's start. If
+ * that fails too, the last error is thrown and the caller falls back
+ * to the Verified Question Bank.
+ *
+ * The deadline is enforced with a single AbortController + timer:
+ * both legs share the controller's signal, so a hang on either leg is
+ * aborted when the deadline fires and the total can never exceed it
+ * (plus timer imprecision of a few ms). Legs are single-attempt — no
+ * 500/503 retry inside the chain — because a retry would eat the other
+ * leg's window; the chain itself is the retry (Groq, then Gemini).
+ *
+ * An abort of the outer signal (batch budget or student cancel) stops
+ * the chain immediately with AiError and never tries the next leg.
+ */
+async function generateTextViaChain(
+  prompt: string,
+  schema: "questions" | "plan",
+  outerSignal: AbortSignal | undefined,
+  lang: Language,
+  chainTimeoutMs: number = AI_CHAIN_TIMEOUT_MS,
+): Promise<string> {
+  const startedAt = Date.now();
+  const remainingMs = () => chainTimeoutMs - (Date.now() - startedAt);
+  const chainController = new AbortController();
+  const chainTimer = setTimeout(() => chainController.abort(), chainTimeoutMs);
+  const abortChain = () => chainController.abort();
+  outerSignal?.addEventListener("abort", abortChain, { once: true });
+  try {
+    if (outerSignal?.aborted) {
+      throw new AiError(t(lang, "ai.batchAborted"));
+    }
+    // Leg 1 — Groq. Any failure falls through to Gemini.
+    try {
+      return await generateTextViaApiRoute(
+        prompt,
+        schema,
+        chainController.signal,
+        lang,
+        "/api/generate-questions-groq",
+        GROQ_MODEL,
+      );
+    } catch (groqError) {
+      if (outerSignal?.aborted) {
+        throw new AiError(t(lang, "ai.batchAborted"));
+      }
+      if (remainingMs() <= 0) {
+        // The chain deadline fired during Groq: no time left for Gemini.
+        throw new AiTimeoutError();
+      }
+      // Leg 2 — Gemini gets only the time left of the chain deadline.
+      try {
+        return await generateTextViaApiRoute(
+          prompt,
+          schema,
+          chainController.signal,
+          lang,
+          "/api/generate-questions",
+          CLOUD_MODEL,
+        );
+      } catch (geminiError) {
+        if (outerSignal?.aborted) {
+          throw new AiError(t(lang, "ai.batchAborted"));
+        }
+        if (remainingMs() <= 0) {
+          throw new AiTimeoutError();
+        }
+        throw geminiError;
+      }
+    }
+  } finally {
+    clearTimeout(chainTimer);
+    outerSignal?.removeEventListener("abort", abortChain);
+  }
 }
 
 /**
@@ -379,10 +484,11 @@ export function buildQuestionPrompt(subtest: SubtestId, batchCount: number, topi
  *      validator can never return VALID for them, so two generation calls
  *      would be wasted. They are served straight from the Verified Bank
  *      (bankOnly: true, no AI call, inferenceSource null).
- *   1. Generate one batch, parse it, and validate every question with the
- *      deterministic validator. Only VALID questions are kept (marked
- *      `verified: true`, `verifiedBy: "validator"`); INVALID and
- *      INCONCLUSIVE are dropped.
+ *   1. Generate one batch through the Groq→Gemini chain (20s total
+ *      per attempt: Groq first, Gemini only with the time left), parse
+ *      it, and validate every question with the deterministic validator.
+ *      Only VALID questions are kept (marked `verified: true`,
+ *      `verifiedBy: "validator"`); INVALID and INCONCLUSIVE are dropped.
  *   2. If the batch is short, regenerate ONCE for the shortfall only
  *      (max 2 generations per question in total), while the 90s soft batch
  *      budget remains. The session inferenceSource is the source shared by
@@ -414,6 +520,9 @@ export async function generateQuestions(
     signal?: AbortSignal;
     /** UI language for user-facing error messages (default "id"). */
     lang?: Language;
+    /** Test hook: total deadline for one Groq→Gemini chain attempt
+     *  (default AI_CHAIN_TIMEOUT_MS). Production always uses the default. */
+    chainTimeoutMs?: number;
   },
 ): Promise<GeneratedSet> {
   const info = SUBTESTS[subtest];
@@ -445,12 +554,15 @@ export async function generateQuestions(
     idSuffix: string,
   ): Promise<{ questions: Question[]; inferenceSource: InferenceSource }> => {
     const prompt = buildQuestionPrompt(subtest, batchCount, topics);
-    // The route serves every batch from the cloud, so its source is
+    // The chain serves every batch from the cloud, so its source is
     // always IN_CLOUD. The parse + validate steps below are unchanged:
     // the validator is still the gate, and only VALID questions are kept.
-    const text = await callAiWithRetry(
-      (attemptSignal) => generateTextViaApiRoute(prompt, "questions", attemptSignal, lang),
-      { signal, lang },
+    const text = await generateTextViaChain(
+      prompt,
+      "questions",
+      signal,
+      lang,
+      options?.chainTimeoutMs,
     );
     const parsed = parseGeneratedQuestionsText(
       text,
@@ -603,7 +715,14 @@ export async function generateDrillPlan(
   ].join(" ");
   try {
     const text = await callAiWithRetry((signal) =>
-      generateTextViaApiRoute(prompt, "plan", signal, lang),
+      generateTextViaApiRoute(
+        prompt,
+        "plan",
+        signal,
+        lang,
+        "/api/generate-questions-groq",
+        GROQ_MODEL,
+      ),
     );
     const cleaned = text
       .replace(/```json\s*/gi, "")

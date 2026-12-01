@@ -298,3 +298,68 @@ build` — all green.
 `GROQ_API_KEY` (Production) alongside the existing `GEMINI_API_KEY`;
 the app runs in sample mode until the Groq key is present. The Gemini
 key stays as a spare for the alternative route.
+
+## 11. Fallback chain Groq → Gemini → bank, 20s total (1 Dec 2026 ~00:00 WIB)
+
+User decision 2026-12-01: the fork should switch providers
+automatically instead of serving bank questions the moment Groq fails.
+Total budget for Groq+Gemini is 20 seconds per generation batch.
+
+**How the chain works (`src/lib/ai.ts`, `generateTextViaChain`):**
+one AbortController + one 20s timer per batch. Leg 1 is Groq
+(gpt-oss-20b via `/api/generate-questions-groq`); on ANY failure
+(HTTP error, timeout, network error, bad format) leg 2 is Gemini
+(hydrogen via `/api/generate-questions`) with only the time left of
+the 20s. If that fails too, the caller falls back to the Verified
+Question Bank, exactly as before. Legs are single-attempt — no 500/503
+retry inside the chain, because a retry would eat the other leg's
+window; the chain itself is the retry (Groq, then Gemini). An abort of
+the outer signal (90s batch budget, student cancel) stops the chain
+immediately and never tries the next leg. The drill plan still uses
+the Groq route only (via `callAiWithRetry`); the chain covers
+question generation. The validator (`validation.ts`) is UNCHANGED —
+still the gate; only VALID questions reach the student.
+
+**What changed (pushed):** `src/lib/ai.ts` (chain, `AI_CHAIN_TIMEOUT_MS
+= 20_000`, `generateTextViaApiRoute` now takes route + model,
+`generateBatch` uses the chain, `chainTimeoutMs` test hook on
+`generateQuestions`), `src/lib/ai-generation.test.ts` (fetch stub now
+forwards URL + signal; 429 test updated to 2 calls — Groq 429 then
+Gemini 429 — and 3 new chain tests: Groq fails → Gemini answers;
+hanging Groq aborted at the deadline → bank; hanging Gemini aborted
+at the deadline → bank). Verified by 233 unit tests (230 + 3 new),
+`tsc --noEmit`, and `next build` — all green.
+
+**Live test of the chain (harness `~/workspace/slay-harness/chain_live.py`,
+same algorithm against the real provider APIs via the vault keys,
+same product prompt — 5 soal matematika — scored with the product
+validator; the Next.js routes are thin wrappers around the same
+provider calls, and the browser code path itself is covered by the
+mocked unit tests above):**
+
+| Scenario | What happened | Total |
+|---|---|---|
+| S1 normal: Groq gpt-oss-20b | Answered 200 in 8.3s (json mode, 1 attempt); 5 parsed, **0/5 valid** (3 invalid key-explanation-mismatch, 2 inconclusive correctness-unverifiable) | 8.3s |
+| S2 fallback: Groq forced fail (invalid model) → Gemini hydrogen | Groq 404 model_not_found in 0.6s → Gemini attempted with the remaining ~19s → 503 "high demand" in 5.0s → bank | 5.6s |
+| S3 both fail: Groq invalid model + Gemini invalid model | Groq 404 in 0.4s → Gemini 404 in 0.5s → bank (no AI text) | 0.8s |
+
+All three totals are inside the 20s chain budget. The fallback leg
+was genuinely attempted live in S2 (not just in mocks).
+
+**Honest caveats:**
+
+- S1's 0/5 vs Run 4's 3/5 for the same model and the same prompt is
+  small-sample variance (n=5): the 60% point estimate is noisy, and
+  this batch would have regenerated once for the shortfall, then been
+  completed from the bank. What the chain guarantees is availability
+  (an answer in seconds), not a valid question every batch — the
+  validator still decides what reaches the student.
+- The Gemini window is narrow by construction: after a fast Groq
+  failure (~1s) Gemini gets ~19s, but a healthy Gemini needs ~25s
+  for 3 questions (27 Nov, Firebase), so it rarely finishes in time
+  even when it is not overloaded — and tonight it 503s in ~5s
+  anyway. In practice the chain is Groq plus the bank, with a narrow
+  Gemini window. That matches the user's 20s decision, not a defect
+  in the chain.
+- Total live generate calls today: **25** (Run 2: 6, Run 3: 9, Run 4:
+  7, chain live: 3).
