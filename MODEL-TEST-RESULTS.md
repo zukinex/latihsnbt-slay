@@ -130,3 +130,60 @@ Notes:
 - The original repo (`zukinex/latihsnbt`) and its Vercel deployment were
   NOT touched by any step in this work.
 - No Vercel deployment and no Devpost submission were made for the fork.
+
+## 8. Run 2 — direct Gemini API via AI Studio key (1 Dec 2026 ~23:00 WIB)
+
+**What changed first:** the fork no longer calls Firebase AI Logic at
+all. `src/app/api/generate-questions/route.ts` (new) calls
+`generativelanguage.googleapis.com generateContent` with `GEMINI_API_KEY`
+from the server env; `src/lib/ai.ts` calls that route instead of the
+Firebase SDK, and `src/lib/gemini.ts` (new) holds the free-model
+allowlist, the default model, and the plain JSON schemas. The validator
+(`src/lib/validation.ts`) is UNCHANGED — still the gate: only VALID
+questions reach the student, invalid/inconclusive are regenerated once
+then replaced from the Verified Bank. Verified by 219 unit tests
+(incl. 10 route tests), `tsc --noEmit`, and `next build` — all green.
+
+**Test protocol:** the EXACT product prompt (`buildQuestionPrompt`,
+matematika, subtopics from `SUBTESTS`) + the EXACT response schema
+(`QUESTION_JSON_SCHEMA`), 60s per-attempt timeout, app retry policy
+(500/503 retried max 3x, backoff 2s/4s; timeout and 429 never retried),
+~13s pacing between models, stop on 429. Harness:
+`/tmp/slay_gemini_call.py` (calls via the vault key) +
+`/tmp/slay_print_prompt.ts` (prompt/schema from product code).
+
+**Result: NO valid-rate data — no model ever returned a question.**
+
+| Model | Calls | Outcome |
+|---|---|---|
+| `gemini-4-hydrogen` (5 soal) | 2 attempts | 503 "high demand" (12.1s), then socket timeout (64.3s) |
+| `gemini-4-hydrogen` (3 soal, diagnostic) | 1 attempt | Socket timeout (60.1s) |
+| `gemini-4-neon` (5 soal) | 1 attempt | 429 — free-tier quota **limit: 0** on this key |
+
+**Neon is DISQUALIFIED, decisively:** the 429 body lists every
+free-tier neon metric at limit 0 (requests/day, requests/min, input
+tokens/day, input tokens/min — "retry in 15h46m" does not help when the
+limit itself is 0). Neon can never answer with this free key, so it was
+removed from the route's allowlist (`GEMINI_FREE_MODELS` is now
+hydrogen only; the route 400s on neon). Argon/Carbon stay banned (paid).
+
+**Hydrogen is INCONCLUSIVE, not beaten:** 0 questions came back, so
+there is nothing to score — the valid rate is undefined, not 0%.
+Three timeouts (5, 5, and 3 questions) plus one 503 "high demand"
+mean the service was slow/overloaded during this window, not that the
+model writes bad questions. Note the 3-question timeout is NOT a batch
+size effect (the same protocol answered in ~25s via Firebase on 27
+Nov). It is also NOT the test path: a warm `list_models` call through
+the same path takes 0.78s.
+
+**Default model: hydrogen stays.** No clear winner exists (no data),
+so `CLOUD_MODEL` remains `gemini-4-hydrogen` on the prior live evidence
+(27 Nov: ~33% valid, ~25s for 3 questions via Firebase).
+
+**Open risk:** if hydrogen via the direct API consistently needs more
+than the product's 60s per-attempt timeout, tryouts would always time
+out and fall back to the bank. Re-test on a non-overload day, or from
+the deployed Vercel app (direct Google latency, no test harness), before
+treating the 60s budget as sufficient for this transport. Total live
+generate calls used today: 6 (well inside the ~20/day hydrogen figure,
+secondary source).

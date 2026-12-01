@@ -1,49 +1,30 @@
-// AI generation through Firebase AI Logic (firebase/ai) — the ONLY way this
-// app calls any AI model (hard hackathon rule).
+// AI generation for the SLAY fork — through the server-side route
+// (src/app/api/generate-questions), which calls the Gemini Developer API
+// with the fork's own Google AI Studio key (GEMINI_API_KEY, server env).
+// The fork does NOT use Firebase AI Logic: that project enforces App
+// Check (a non-browser call has no valid token, so every call 401s) and
+// shares its quota with the #BuildHybridAI original. The route is the
+// ONLY way this app calls any AI model; the key never reaches the
+// browser.
 //
-// Verified against the official docs (firebase.google.com/docs/ai-logic,
-// crawled 2026-11-24):
-//   import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, Schema }
-//     from "firebase/ai";
-//   const ai = getAI(firebaseApp, { backend: new GoogleAIBackend() });
-//   const model = getGenerativeModel(ai, {
-//     mode: InferenceMode.PREFER_ON_DEVICE,          // drill cepat
-//     // mode: InferenceMode.PREFER_IN_CLOUD,        // tryout + analisis
-//     inCloudParams: { generationConfig: {
-//       responseMimeType: "application/json", responseSchema: schema } },
-//     onDeviceParams: { promptOptions: { responseConstraint: schema } },
-//   });
-//   const result = await model.generateContent(prompt);
-//   result.response.text();            // generated JSON string
-//   result.response.inferenceSource;   // "ON_DEVICE" | "IN_CLOUD" (SDK v12.5.0+)
+// What does NOT change: every generated question still passes the
+// deterministic validator (see validation.ts) before it reaches a
+// student. Only VALID questions are kept; INVALID and INCONCLUSIVE are
+// regenerated once (shortfall only), then replaced from the Verified
+// Question Bank (see verified-bank.ts). The caller is told how many
+// questions came from the bank, so the UI can say so honestly.
 //
 // Notes:
-// - The cloud model is gemini-4-hydrogen (stable, Firebase AI Logic docs,
-//   verified 2026-11-27) with ThinkingLevel.LOW, set explicitly in
-//   `inCloudParams.model`. It replaced gemini-3.8-flash on 2026-11-27
-//   after that model never answered within the 60s timeout in live tests
-//   (3 timeouts, 0 questions), while Hydrogen answered in ~25s.
-// - On-device inference uses Chrome's Prompt API (Gemini Nano). Its
-//   supported languages are limited, so Indonesian prompts will usually
-//   fall back to the cloud — that is the designed behaviour of
-//   PREFER_ON_DEVICE, and the UI always shows which source actually served
-//   the request (never faked).
-// - Every generation is validated strictly (see validation.ts): only VALID
-//   questions reach the student. Invalid/inconclusive ones are regenerated
-//   once (shortfall only), then replaced from the Verified Question Bank
-//   (see verified-bank.ts). The caller is told how many questions came
-//   from the bank, so the UI can say so honestly.
+// - The cloud model is CLOUD_MODEL (see gemini.ts), ThinkingLevel LOW
+//   on the API side — LOW keeps responses inside the 60s call timeout
+//   (verified live 2026-11-27: hydrogen answered in ~25s).
+// - The route serves every batch from the cloud, so the session
+//   inference source is always "IN_CLOUD" (never on-device). The
+//   on-device Nano path of the original is gone in this fork: Nano does
+//   not support Indonesian prompts, so it never served a question here.
+//   The UI badge ("(cloud)") is honest about that.
 
-import {
-  getAI,
-  getGenerativeModel,
-  GoogleAIBackend,
-  InferenceMode,
-  Schema,
-  ThinkingLevel,
-  type GenerativeModel,
-} from "firebase/ai";
-import { getFirebaseApp } from "./firebase";
+import { CLOUD_MODEL } from "./gemini";
 import { t, type Language } from "./i18n";
 import { parseGeneratedQuestionsText, shuffle } from "./logic";
 import { applyCorrections, getCachedCorrections } from "./reports";
@@ -127,12 +108,12 @@ export const AI_BATCH_BUDGET_MS = 90_000;
 
 /**
  * True when the error is an HTTP 500/503 from the AI backend (transient
- * overload). The Firebase AI Logic error carries the status in brackets,
+ * overload). The route error carries the status in brackets,
  * e.g. "[500 Internal Server Error] This model is currently experiencing
  * high demand...". ONLY the bracketed status counts — loose phrases such
  * as "high demand" must never trigger a retry on their own (a 403 could
  * carry the same words). Only 500/503 errors are retried; anything else
- * (403, 400, timeout, ...) fails immediately.
+ * (403, 400, 429, timeout, ...) fails immediately.
  */
 export function isRetryableAiError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
@@ -242,14 +223,54 @@ export async function callAiWithRetry<T>(
   throw lastError;
 }
 
-let aiService: ReturnType<typeof getAI> | null = null;
-
-function getAiService() {
-  if (aiService) return aiService;
-  const app = getFirebaseApp();
-  if (!app) return null;
-  aiService = getAI(app, { backend: new GoogleAIBackend() });
-  return aiService;
+/**
+ * Call the server-side generation route with a prompt and return the
+ * model's raw JSON text. The route calls the Gemini API with the fork's
+ * own key (server env); the browser never sees the key. The route's
+ * error message keeps the upstream "[status ...]" prefix, so the retry
+ * policy in callAiWithRetry still tells a retryable 500/503 from a
+ * never-retried 429/400/403. A non-JSON or empty reply is a format
+ * error, not a success.
+ */
+async function generateTextViaApiRoute(
+  prompt: string,
+  schema: "questions" | "plan",
+  signal: AbortSignal,
+  lang: Language,
+): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch("/api/generate-questions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, model: CLOUD_MODEL, schema }),
+      signal,
+    });
+  } catch (error) {
+    // A fetch abort surfaces here as an AbortError; let callAiWithRetry
+    // classify it (timeout / outer abort) instead of relabelling it.
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw new AiError(t(lang, "ai.badFormat"));
+  }
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    // Non-JSON error body: fall through to the generic format error.
+  }
+  if (!res.ok) {
+    const message = (data as { error?: unknown } | null)?.error;
+    throw new AiError(
+      typeof message === "string" && message.length > 0
+        ? message
+        : t(lang, "ai.badFormat"),
+    );
+  }
+  const text = (data as { text?: unknown } | null)?.text;
+  if (typeof text !== "string" || text.length === 0) {
+    throw new AiError(t(lang, "ai.badFormat"));
+  }
+  return text;
 }
 
 /**
@@ -265,84 +286,15 @@ export function aiFailureMessage(error: unknown, lang: Language = "id"): string 
   if (isRetryableAiError(error))
     return lang === "en" ? AI_OVERLOADED_MESSAGE_EN : AI_OVERLOADED_MESSAGE;
   if (lang === "en") {
-    return `Failed to call Firebase AI Logic: ${error instanceof Error ? error.message : "unknown error"}`;
+    return `Failed to call the Gemini API: ${error instanceof Error ? error.message : "unknown error"}`;
   }
-  return `Gagal memanggil Firebase AI Logic: ${error instanceof Error ? error.message : "error tidak diketahui"}`;
+  return `Gagal memanggil Gemini API: ${error instanceof Error ? error.message : "error tidak diketahui"}`;
 }
 
-// --- Question schema (Firebase Schema helpers, per the docs) ---
-
-const questionSchema = Schema.object({
-  properties: {
-    questions: Schema.array({
-      items: Schema.object({
-        properties: {
-          text: Schema.string(),
-          options: Schema.array({ items: Schema.string() }),
-          answerIndex: Schema.number(),
-          subtopic: Schema.string(),
-          explanation: Schema.string(),
-        },
-      }),
-    }),
-  },
-});
-
-const drillPlanSchema = Schema.object({
-  properties: {
-    days: Schema.array({
-      items: Schema.object({
-        properties: {
-          day: Schema.number(),
-          subtopic: Schema.string(),
-          focus: Schema.string(),
-          target: Schema.string(),
-        },
-      }),
-    }),
-  },
-});
-
-function buildQuestionModel(
-  mode: SessionMode,
-  inferenceModeOverride?: InferenceMode,
-  lang: Language = "id",
-): GenerativeModel {
-  const ai = getAiService();
-  if (!ai) throw new AiError(t(lang, "ai.notConfigured"));
-  // Drill cepat: prefer on-device (Nano if available, cloud fallback).
-  // Tryout: prefer cloud (longer, calibrated questions + analysis).
-  // The override exists ONLY for the cloud-only live test (ONLY_IN_CLOUD,
-  // so a Nano fallback can never mask a cloud failure). Product call sites
-  // never pass it, so product behavior is unchanged.
-  const inferenceMode =
-    inferenceModeOverride ??
-    (mode === "drill" ? InferenceMode.PREFER_ON_DEVICE : InferenceMode.PREFER_IN_CLOUD);
-  return getGenerativeModel(ai, {
-    mode: inferenceMode,
-    inCloudParams: {
-      // Cloud model: gemini-4-hydrogen (stable; the documented replacement
-      // for the gemini-3.8-flash line), used automatically as
-      // the PREFER_ON_DEVICE fallback and for PREFER_IN_CLOUD.
-      // ThinkingLevel.LOW: Hydrogen defaults to HIGH; LOW keeps responses
-      // inside the 60s call timeout (verified live 2026-11-27: ~25s).
-      model: "gemini-4-hydrogen",
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: questionSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    },
-    onDeviceParams: {
-      promptOptions: { responseConstraint: questionSchema },
-    },
-  });
-}
-
-function readInferenceSource(result: { response: { inferenceSource?: unknown } }): InferenceSource {
-  const s = result.response.inferenceSource;
-  return s === "ON_DEVICE" || s === "IN_CLOUD" ? s : null;
-}
+// The request schemas live in gemini.ts as plain JSON Schema
+// (QUESTION_JSON_SCHEMA / DRILL_PLAN_JSON_SCHEMA) — the route sends
+// them to the Gemini API. The response shape they enforce is exactly
+// what parseGeneratedQuestionsText and the validator expect.
 
 /**
  * Combine the inference sources of the two generation batches into the
@@ -381,12 +333,13 @@ export interface GeneratedSet {
 /** Loading stages reported to the UI while a session is being generated. */
 export type GenerationStage = "generating" | "regenerating" | "bank";
 
-/**
- * The product prompt for one generation batch, verbatim. `batchCount` is
- * the number of questions this batch asks for — the first batch asks for
- * `count`, a regeneration asks only for the shortfall.
+/** The product prompt for one generation batch, verbatim. Exported so
+ *  the model test harness uses the EXACT prompt the app sends (no copy
+ *  that can drift). `batchCount` is the number of questions this batch
+ *  asks for — the first batch asks for `count`, a regeneration asks
+ *  only for the shortfall.
  */
-function buildQuestionPrompt(subtest: SubtestId, batchCount: number, topics: string[]): string {
+export function buildQuestionPrompt(subtest: SubtestId, batchCount: number, topics: string[]): string {
   const info = SUBTESTS[subtest];
   // Literasi Inggris: bacaan, pertanyaan, dan pilihan jawaban dalam Bahasa
   // Inggris; pembahasan tetap Bahasa Indonesia (konsisten dengan UI app).
@@ -411,8 +364,8 @@ function buildQuestionPrompt(subtest: SubtestId, batchCount: number, topics: str
 }
 
 /**
- * Generate `count` ORIGINAL SNBT-style questions for a subtest via Firebase
- * AI Logic. Questions are generated live — never copied from real SNBT
+ * Generate `count` ORIGINAL SNBT-style questions for a subtest via the
+ * server-side Gemini route. Questions are generated live — never copied from real SNBT
  * questions (those belong to SNPMB and are not freely published).
  * `focusSubtopics` narrows generation to specific subtopics (used by the
  * drill plan's per-day drills).
@@ -452,7 +405,6 @@ export async function generateQuestions(
   mode: SessionMode,
   focusSubtopics?: string[],
   options?: {
-    inferenceMode?: InferenceMode;
     /** Loading-stage callback for the UI (generating/regenerating/bank). */
     onProgress?: (stage: GenerationStage) => void;
     /** External abort (the UI Cancel button). Aborts the batch like the budget does. */
@@ -463,7 +415,6 @@ export async function generateQuestions(
 ): Promise<GeneratedSet> {
   const info = SUBTESTS[subtest];
   const lang = options?.lang ?? "id";
-  const model = buildQuestionModel(mode, options?.inferenceMode, lang);
   const topics = focusSubtopics && focusSubtopics.length > 0 ? focusSubtopics : info.subtopics;
   const report = (stage: GenerationStage) => options?.onProgress?.(stage);
 
@@ -491,13 +442,15 @@ export async function generateQuestions(
     idSuffix: string,
   ): Promise<{ questions: Question[]; inferenceSource: InferenceSource }> => {
     const prompt = buildQuestionPrompt(subtest, batchCount, topics);
-    const result = await callAiWithRetry(
-      (attemptSignal) =>
-        model.generateContent(prompt, { timeout: AI_CALL_TIMEOUT_MS, signal: attemptSignal }),
+    // The route serves every batch from the cloud, so its source is
+    // always IN_CLOUD. The parse + validate steps below are unchanged:
+    // the validator is still the gate, and only VALID questions are kept.
+    const text = await callAiWithRetry(
+      (attemptSignal) => generateTextViaApiRoute(prompt, "questions", attemptSignal, lang),
       { signal, lang },
     );
     const parsed = parseGeneratedQuestionsText(
-      result.response.text(),
+      text,
       subtest,
       "ai",
       `ai-${subtest}-${Date.now()}-${batchToken}-${idSuffix}`,
@@ -505,7 +458,7 @@ export async function generateQuestions(
     if (!parsed || parsed.length === 0) {
       throw new AiError(t(lang, "ai.badFormat"));
     }
-    return { questions: parsed, inferenceSource: readInferenceSource(result) };
+    return { questions: parsed, inferenceSource: "IN_CLOUD" };
   };
 
   // Soft 90s batch budget: aborts the in-flight request when it expires.
@@ -531,8 +484,8 @@ export async function generateQuestions(
     // A batch counts toward the session's inference source only when it
     // actually contributes at least one validated question: a batch whose
     // questions are all dropped must not colour the session (GPT round 3
-    // edge case — e.g. an all-invalid ON_DEVICE first batch must not turn
-    // an all-cloud session into MIXED).
+    // edge case — e.g. an all-invalid first batch must not turn a session
+    // whose valid questions all came from the second batch into MIXED).
     if (firstValid.length > 0) inferenceSource = first.inferenceSource;
     // One regeneration, for the shortfall only, while budget remains.
     const shortfall = count - valid.length;
@@ -587,7 +540,7 @@ export async function generateQuestions(
   // verdict is refused here as well.
   for (const q of valid) {
     if (q.source === "ai") {
-      addVerified(q, { generator: "gemini-4-hydrogen", difficulty: "SNBT" });
+      addVerified(q, { generator: CLOUD_MODEL, difficulty: "SNBT" });
     }
   }
   return {
@@ -633,27 +586,6 @@ export async function generateDrillPlan(
   weakness: WeaknessEntry[],
   lang: Language = "id",
 ): Promise<DrillPlan | null> {
-  const ai = getAiService();
-  if (!ai) return null;
-  const model = getGenerativeModel(ai, {
-    // On-device first (Nano) when the prompt language is supported —
-    // English in EN mode. Indonesian prompts fall back to cloud
-    // automatically (Nano does not support "id"), so the plan is still
-    // generated in both modes; the UI shows which source actually served it.
-    mode: InferenceMode.PREFER_ON_DEVICE,
-    inCloudParams: {
-      // Same cloud model as question generation (gemini-4-hydrogen).
-      model: "gemini-4-hydrogen",
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: drillPlanSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    },
-    onDeviceParams: {
-      promptOptions: { responseConstraint: drillPlanSchema },
-    },
-  });
   const weakLines = weakness
     .map((w) => `- ${w.subtopic}: ${w.correct}/${w.total} benar (${w.percent}%)`)
     .join("\n");
@@ -667,11 +599,10 @@ export async function generateDrillPlan(
     `Jawab HANYA dengan JSON sesuai skema: {"days": [{"day": 1, "subtopic": "...", "focus": "...", "target": "..."}]}.`,
   ].join(" ");
   try {
-    const result = await callAiWithRetry((signal) =>
-      model.generateContent(prompt, { timeout: AI_CALL_TIMEOUT_MS, signal }),
+    const text = await callAiWithRetry((signal) =>
+      generateTextViaApiRoute(prompt, "plan", signal, lang),
     );
-    const cleaned = result.response
-      .text()
+    const cleaned = text
       .replace(/```json\s*/gi, "")
       .replace(/```\s*/g, "")
       .trim();
@@ -686,14 +617,14 @@ export async function generateDrillPlan(
       focus: d.focus as string,
       target: d.target as string,
     }));
-    return { source: "ai", days, inferenceSource: readInferenceSource(result) };
+    return { source: "ai", days, inferenceSource: "IN_CLOUD" };
   } catch {
     return null;
   }
 }
 
-/** Sample-question fallback set for a subtest (used when Firebase is not
- *  configured or AI generation fails). Always labelled "Soal contoh".
+/** Sample-question fallback set for a subtest (used when the Gemini API
+ *  is not configured or AI generation fails). Always labelled "Soal contoh".
  * Returns a shuffled subset of `count` questions so a drill does not always
  * show the same first questions; when `focusSubtopics` is given (per-topic
  * drills), questions of those subtopics come first, then the rest fill up

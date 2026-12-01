@@ -189,7 +189,7 @@ describe("aiFailureMessage", () => {
   });
 
   it("other errors keep the technical message", () => {
-    expect(aiFailureMessage(err403())).toContain("Gagal memanggil Firebase AI Logic");
+    expect(aiFailureMessage(err403())).toContain("Gagal memanggil Gemini API");
     expect(aiFailureMessage(err403())).toContain("403");
   });
 });

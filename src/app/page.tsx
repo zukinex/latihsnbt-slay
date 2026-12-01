@@ -1,6 +1,8 @@
 // LatihSNBT — home → drill/tryout → results → drill plan → retest.
-// Client component: all AI calls happen in the browser through Firebase AI
-// Logic; progress lives in localStorage (guests, no login).
+// Client component: all AI calls go through the server-side route
+// (/api/generate-questions), which calls the Gemini API with the fork's
+// own key; the browser never sees the key. Progress lives in
+// localStorage (guests, no login).
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
@@ -9,7 +11,6 @@ import QuizScreen from "../components/QuizScreen";
 import ResultsScreen from "../components/ResultsScreen";
 import { AiError, generateDrillPlan, generateQuestions, sampleSet } from "../lib/ai";
 import type { GeneratedSet, GenerationStage } from "../lib/ai";
-import { getFirebaseConfigStatus } from "../lib/firebase";
 import { readLanguage, saveLanguage, t, type Language } from "../lib/i18n";
 import { ensureCorrectionsLoaded } from "../lib/reports";
 import {
@@ -86,7 +87,26 @@ export default function Home() {
     document.documentElement.lang = lang;
   }, [lang]);
 
-  const [configured] = useState(() => getFirebaseConfigStatus().configured);
+  // AI mode is on only when the server route reports a Gemini key
+  // (GET /api/generate-questions). Until that check resolves, the app
+  // runs in sample mode — never the other way round.
+  const [configured, setConfigured] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/generate-questions")
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled) {
+          setConfigured((d as { configured?: unknown }).configured === true);
+        }
+      })
+      .catch(() => {
+        // Unreachable route: stay in sample mode.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [stage, setStage] = useState<Stage>("home");
   // Initialised in "id"; overwritten with the current language whenever a
   // session starts, so the stored language never leaks into the first render.
@@ -236,9 +256,8 @@ export default function Home() {
       };
       setHistory(saveSession(record));
 
-      // Drill plan: AI (on-device when available, cloud fallback) when
-      // configured, otherwise the deterministic fallback built from the
-      // weakness map.
+      // Drill plan: AI via the server route when configured, otherwise
+      // the deterministic fallback built from the weakness map.
       const map = computeWeaknessMap(done);
       setPlanLoading(true);
       setStage("results");

@@ -2,46 +2,37 @@
 // one regeneration for the shortfall only, Verified Bank fallback, soft
 // 90s batch budget, and student cancellation.
 //
-// The Firebase AI SDK is mocked (no network, no real model). The Verified
-// Question Bank is REAL (static audited seed + stubbed localStorage), so
-// these tests prove the whole fallback chain end-to-end.
+// The server route (/api/generate-questions) is mocked at the fetch
+// boundary (no network, no real model). The Verified Question Bank is
+// REAL (static audited seed + stubbed localStorage), so these tests
+// prove the whole fallback chain end-to-end.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 
 const mockState = vi.hoisted(() => ({
-  generateContent: vi.fn() as Mock<(...args: unknown[]) => Promise<unknown>>,
+  route: vi.fn() as Mock<(...args: unknown[]) => Promise<unknown>>,
   prompts: [] as string[],
+  models: [] as string[],
+  schemas: [] as string[],
 }));
 
-vi.mock("firebase/ai", () => ({
-  getAI: () => ({}),
-  GoogleAIBackend: class {},
-  InferenceMode: {
-    PREFER_ON_DEVICE: "PREFER_ON_DEVICE",
-    PREFER_IN_CLOUD: "PREFER_IN_CLOUD",
-    ONLY_IN_CLOUD: "ONLY_IN_CLOUD",
+// The client sends the prompt, model and schema in the POST body; the
+// mock records them and returns whatever the test configured on
+// mockState.route (a Response-like object).
+vi.stubGlobal(
+  "fetch",
+  async (_url: unknown, init?: { body?: string }) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      prompt?: unknown;
+      model?: unknown;
+      schema?: unknown;
+    };
+    mockState.prompts.push(String(body.prompt ?? ""));
+    mockState.models.push(String(body.model ?? ""));
+    mockState.schemas.push(String(body.schema ?? ""));
+    return mockState.route();
   },
-  ThinkingLevel: {
-    MINIMAL: "MINIMAL",
-    LOW: "LOW",
-    MEDIUM: "MEDIUM",
-    HIGH: "HIGH",
-  },
-  Schema: {
-    object: () => ({}),
-    array: () => ({}),
-    string: () => ({}),
-    number: () => ({}),
-  },
-  getGenerativeModel: () => ({
-    generateContent: async (prompt: string) => {
-      mockState.prompts.push(prompt);
-      return mockState.generateContent(prompt);
-    },
-  }),
-}));
-
-vi.mock("./firebase", () => ({ getFirebaseApp: () => ({}) }));
+);
 
 // Minimal browser stub for the runtime bank (vitest runs in Node).
 const localStore = new Map<string, string>();
@@ -61,21 +52,11 @@ import { sessionInferenceSource } from "./logic";
 import type { Question } from "./types";
 import { getBankStats } from "./verified-bank";
 
-function aiResponse(questions: Record<string, unknown>[]) {
+function routeResponse(questions: Record<string, unknown>[]) {
   return {
-    response: {
-      text: () => JSON.stringify({ questions }),
-      inferenceSource: "IN_CLOUD",
-    },
-  };
-}
-
-function aiResponseWithSource(questions: Record<string, unknown>[], source: string) {
-  return {
-    response: {
-      text: () => JSON.stringify({ questions }),
-      inferenceSource: source,
-    },
+    ok: true,
+    status: 200,
+    json: async () => ({ text: JSON.stringify({ questions }) }),
   };
 }
 
@@ -137,14 +118,16 @@ function invalidMath(id: string): Record<string, unknown> {
 
 beforeEach(() => {
   localStore.clear();
-  mockState.generateContent.mockReset();
+  mockState.route.mockReset();
   mockState.prompts.length = 0;
+  mockState.models.length = 0;
+  mockState.schemas.length = 0;
 });
 
 describe("generateQuestions — validation gate and regeneration", () => {
   it("returns an all-valid batch, all verified, nothing from the bank", async () => {
-    mockState.generateContent.mockResolvedValue(
-      aiResponse([validMath("ai-1", 1), validMath("ai-2", 2), validMath("ai-3", 3)]),
+    mockState.route.mockResolvedValue(
+      routeResponse([validMath("ai-1", 1), validMath("ai-2", 2), validMath("ai-3", 3)]),
     );
     const stages: string[] = [];
     const set = await generateQuestions("matematika", 3, "tryout", undefined, {
@@ -154,37 +137,40 @@ describe("generateQuestions — validation gate and regeneration", () => {
     expect(set.questions.every((q: Question) => q.verified === true)).toBe(true);
     expect(set.fromBank).toBe(0);
     expect(set.generationFailed).toBe(false);
-    expect(mockState.generateContent).toHaveBeenCalledTimes(1);
+    expect(mockState.route).toHaveBeenCalledTimes(1);
+    // The client sends the fork's default model and the questions schema.
+    expect(mockState.models[0]).toBe("gemini-4-hydrogen");
+    expect(mockState.schemas[0]).toBe("questions");
     expect(stages).toEqual(["generating"]);
     // Fresh valid questions are persisted into the runtime bank.
     expect(getBankStats("matematika").runtimeCount).toBe(3);
   });
 
   it("regenerates exactly once, for the shortfall only", async () => {
-    mockState.generateContent
+    mockState.route
       .mockResolvedValueOnce(
-        aiResponse([validMath("ai-1", 1), invalidMath("ai-2"), invalidMath("ai-3")]),
+        routeResponse([validMath("ai-1", 1), invalidMath("ai-2"), invalidMath("ai-3")]),
       )
-      .mockResolvedValueOnce(aiResponse([validMath("ai-4", 4), validMath("ai-5", 5)]));
+      .mockResolvedValueOnce(routeResponse([validMath("ai-4", 4), validMath("ai-5", 5)]));
     const stages: string[] = [];
     const set = await generateQuestions("matematika", 3, "tryout", undefined, {
       onProgress: (s) => stages.push(s),
     });
     expect(set.questions).toHaveLength(3);
     expect(set.fromBank).toBe(0);
-    expect(mockState.generateContent).toHaveBeenCalledTimes(2);
+    expect(mockState.route).toHaveBeenCalledTimes(2);
     expect(mockState.prompts[0]).toContain("Buatkan 3 soal");
     expect(mockState.prompts[1]).toContain("Buatkan 2 soal");
     expect(stages).toEqual(["generating", "regenerating"]);
   });
 
   it("fills from the bank when both generations are all invalid", async () => {
-    mockState.generateContent
+    mockState.route
       .mockResolvedValueOnce(
-        aiResponse([invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")]),
+        routeResponse([invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")]),
       )
       .mockResolvedValueOnce(
-        aiResponse([invalidMath("ai-4"), invalidMath("ai-5"), invalidMath("ai-6")]),
+        routeResponse([invalidMath("ai-4"), invalidMath("ai-5"), invalidMath("ai-6")]),
       );
     const stages: string[] = [];
     const set = await generateQuestions("matematika", 3, "tryout", undefined, {
@@ -194,27 +180,34 @@ describe("generateQuestions — validation gate and regeneration", () => {
     expect(set.fromBank).toBe(3);
     expect(set.questions.every((q: Question) => q.id.startsWith("contoh-"))).toBe(true);
     expect(set.questions.every((q: Question) => q.verified === true)).toBe(true);
-    expect(mockState.generateContent).toHaveBeenCalledTimes(2);
+    expect(mockState.route).toHaveBeenCalledTimes(2);
     expect(stages).toEqual(["generating", "regenerating", "bank"]);
   });
 });
 
 describe("generateQuestions — transport failure and cancellation", () => {
   it("fills from the bank on a 429 (no retry) and reports the failure", async () => {
-    mockState.generateContent.mockRejectedValue(
-      new Error("[429 Too Many Requests] Generate content requests per day limit exceeded"),
-    );
+    // A 429 arrives as a resolved Response with ok: false (not a fetch
+    // rejection): the route keeps the upstream status, so the client
+    // treats it as never-retried, exactly as it treated the Firebase 429.
+    mockState.route.mockResolvedValue({
+      ok: false,
+      status: 429,
+      json: async () => ({
+        error: "[429 Too Many Requests] Generate content requests per day limit exceeded",
+      }),
+    });
     const set = await generateQuestions("matematika", 3, "tryout");
     expect(set.questions).toHaveLength(3);
     expect(set.fromBank).toBe(3);
     expect(set.generationFailed).toBe(true);
     expect(set.questions.every((q: Question) => q.id.startsWith("contoh-"))).toBe(true);
     // A 429 is never retried: exactly one generation attempt.
-    expect(mockState.generateContent).toHaveBeenCalledTimes(1);
+    expect(mockState.route).toHaveBeenCalledTimes(1);
   });
 
   it("fills from the bank when the AI output cannot be parsed", async () => {
-    mockState.generateContent.mockResolvedValue({
+    mockState.route.mockResolvedValue({
       response: { text: () => "bukan JSON sama sekali", inferenceSource: "IN_CLOUD" },
     });
     const set = await generateQuestions("matematika", 3, "tryout");
@@ -232,14 +225,14 @@ describe("generateQuestions — transport failure and cancellation", () => {
     expect(set.questions).toHaveLength(3);
     expect(set.fromBank).toBe(3);
     expect(set.generationFailed).toBe(true);
-    expect(mockState.generateContent).not.toHaveBeenCalled();
+    expect(mockState.route).not.toHaveBeenCalled();
   });
 });
 
 describe("generateQuestions — provenance and unique IDs (P0-4/P0-7)", () => {
   it("marks fresh AI questions verifiedBy 'validator'", async () => {
-    mockState.generateContent.mockResolvedValue(
-      aiResponse([validMath("ai-1", 1), validMath("ai-2", 2)]),
+    mockState.route.mockResolvedValue(
+      routeResponse([validMath("ai-1", 1), validMath("ai-2", 2)]),
     );
     const set = await generateQuestions("matematika", 2, "tryout");
     expect(set.questions).toHaveLength(2);
@@ -247,17 +240,17 @@ describe("generateQuestions — provenance and unique IDs (P0-4/P0-7)", () => {
   });
 
   it("marks bank-filled questions verifiedBy 'audit'", async () => {
-    mockState.generateContent
-      .mockResolvedValueOnce(aiResponse([invalidMath("ai-1"), invalidMath("ai-2")]))
-      .mockResolvedValueOnce(aiResponse([invalidMath("ai-3"), invalidMath("ai-4")]));
+    mockState.route
+      .mockResolvedValueOnce(routeResponse([invalidMath("ai-1"), invalidMath("ai-2")]))
+      .mockResolvedValueOnce(routeResponse([invalidMath("ai-3"), invalidMath("ai-4")]));
     const set = await generateQuestions("matematika", 2, "tryout");
     expect(set.fromBank).toBe(2);
     expect(set.questions.every((q: Question) => q.verifiedBy === "audit")).toBe(true);
   });
 
   it("gives two separate calls disjoint question IDs (same mock IDs in)", async () => {
-    mockState.generateContent.mockResolvedValue(
-      aiResponse([validMath("ai-1", 1), validMath("ai-2", 2), validMath("ai-3", 3)]),
+    mockState.route.mockResolvedValue(
+      routeResponse([validMath("ai-1", 1), validMath("ai-2", 2), validMath("ai-3", 3)]),
     );
     const first = await generateQuestions("matematika", 3, "tryout");
     const second = await generateQuestions("matematika", 3, "tryout");
@@ -272,7 +265,7 @@ describe("generateQuestions — bank-only subtests (P1-12)", () => {
     const set = await generateQuestions("literasi", 5, "tryout", undefined, {
       onProgress: (s) => stages.push(s),
     });
-    expect(mockState.generateContent).not.toHaveBeenCalled();
+    expect(mockState.route).not.toHaveBeenCalled();
     expect(set.bankOnly).toBe(true);
     expect(set.fromBank).toBe(5);
     expect(set.inferenceSource).toBeNull();
@@ -284,80 +277,46 @@ describe("generateQuestions — bank-only subtests (P1-12)", () => {
 
   it("serves a focused literasi drill from the bank, focus subtopics first", async () => {
     const set = await generateQuestions("literasi", 3, "drill", ["Simpulan"]);
-    expect(mockState.generateContent).not.toHaveBeenCalled();
+    expect(mockState.route).not.toHaveBeenCalled();
     expect(set.bankOnly).toBe(true);
     expect(set.questions).toHaveLength(3);
     expect(set.questions.every((q: Question) => q.subtopic === "Simpulan")).toBe(true);
   });
 });
 
-describe("generateQuestions — per-batch inference sources (P1-3, GPT round 2)", () => {
-  // Each case: first batch yields 1 valid question (shortfall 2 triggers
-  // the regeneration), second batch yields the remaining 2 — no bank
-  // fill, so the reported source comes purely from the two batches.
-  // The AI-question count is asserted too: the source must describe the
-  // questions actually in the session, not just the mock responses.
-  async function twoBatchSet(firstSource: string, secondSource: string) {
-    mockState.generateContent
-      .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [validMath("ai-1", 1), invalidMath("ai-2"), invalidMath("ai-3")],
-          firstSource,
-        ),
-      )
-      .mockResolvedValueOnce(
-        aiResponseWithSource([validMath("ai-4", 4), validMath("ai-5", 5)], secondSource),
-      );
-    const set = await generateQuestions("matematika", 3, "tryout");
-    expect(set.questions).toHaveLength(3);
-    expect(set.fromBank).toBe(0);
-    expect(set.questions.filter((q: Question) => q.source === "ai")).toHaveLength(3);
-    expect(mockState.generateContent).toHaveBeenCalledTimes(2);
-    return set;
-  }
-
-  it("both batches on-device → ON_DEVICE", async () => {
-    const set = await twoBatchSet("ON_DEVICE", "ON_DEVICE");
-    expect(set.inferenceSource).toBe("ON_DEVICE");
-  });
-
-  it("both batches cloud → IN_CLOUD", async () => {
-    const set = await twoBatchSet("IN_CLOUD", "IN_CLOUD");
-    expect(set.inferenceSource).toBe("IN_CLOUD");
-  });
-
-  it("first batch on-device, second cloud → MIXED (never all-cloud)", async () => {
-    const set = await twoBatchSet("ON_DEVICE", "IN_CLOUD");
-    expect(set.inferenceSource).toBe("MIXED");
-  });
-
-  it("first batch cloud, second on-device → MIXED (never all-on-device)", async () => {
-    const set = await twoBatchSet("IN_CLOUD", "ON_DEVICE");
-    expect(set.inferenceSource).toBe("MIXED");
-  });
-});
-
-describe("generateQuestions — source only from contributing batches (P0, GPT round 3)", () => {
-  // Every assertion checks the AI-question COUNT in the returned set, not
-  // just the mock's response source: a batch that contributes nothing must
-  // not colour the session's inference source.
+describe("generateQuestions — cloud-only transport (SLAY fork)", () => {
+  // The server route serves every batch from the cloud, so the session
+  // source is IN_CLOUD whenever any batch contributes a validated
+  // question, and null when none does. ON_DEVICE / MIXED can never occur
+  // here — the on-device path of the original is gone in the fork (Nano
+  // does not support Indonesian prompts). Every assertion checks the
+  // AI-question COUNT in the returned set, not just the mock: a batch
+  // that contributes nothing must not colour the session's source.
   function aiCount(set: { questions: Question[] }): number {
     return set.questions.filter((q: Question) => q.source === "ai").length;
   }
 
-  it("first ON_DEVICE contributes nothing, second IN_CLOUD contributes → IN_CLOUD", async () => {
-    mockState.generateContent
+  it("both batches contribute → IN_CLOUD", async () => {
+    mockState.route
       .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")],
-          "ON_DEVICE",
-        ),
+        routeResponse([validMath("ai-1", 1), invalidMath("ai-2"), invalidMath("ai-3")]),
+      )
+      .mockResolvedValueOnce(routeResponse([validMath("ai-4", 4), validMath("ai-5", 5)]));
+    const set = await generateQuestions("matematika", 3, "tryout");
+    expect(set.questions).toHaveLength(3);
+    expect(set.fromBank).toBe(0);
+    expect(aiCount(set)).toBe(3);
+    expect(mockState.route).toHaveBeenCalledTimes(2);
+    expect(set.inferenceSource).toBe("IN_CLOUD");
+  });
+
+  it("first batch contributes nothing, second contributes → IN_CLOUD", async () => {
+    mockState.route
+      .mockResolvedValueOnce(
+        routeResponse([invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")]),
       )
       .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [validMath("ai-4", 1), validMath("ai-5", 2), validMath("ai-6", 3)],
-          "IN_CLOUD",
-        ),
+        routeResponse([validMath("ai-4", 1), validMath("ai-5", 2), validMath("ai-6", 3)]),
       );
     const set = await generateQuestions("matematika", 3, "tryout");
     expect(aiCount(set)).toBe(3);
@@ -365,56 +324,25 @@ describe("generateQuestions — source only from contributing batches (P0, GPT r
     expect(set.inferenceSource).toBe("IN_CLOUD");
   });
 
-  it("first IN_CLOUD contributes, second ON_DEVICE contributes nothing → IN_CLOUD", async () => {
-    mockState.generateContent
+  it("first batch contributes, second contributes nothing → IN_CLOUD", async () => {
+    mockState.route
       .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [validMath("ai-1", 1), invalidMath("ai-2"), invalidMath("ai-3")],
-          "IN_CLOUD",
-        ),
+        routeResponse([validMath("ai-1", 1), invalidMath("ai-2"), invalidMath("ai-3")]),
       )
-      .mockResolvedValueOnce(
-        aiResponseWithSource([invalidMath("ai-4"), invalidMath("ai-5")], "ON_DEVICE"),
-      );
+      .mockResolvedValueOnce(routeResponse([invalidMath("ai-4"), invalidMath("ai-5")]));
     const set = await generateQuestions("matematika", 3, "tryout");
     expect(aiCount(set)).toBe(1);
     expect(set.fromBank).toBe(2);
     expect(set.inferenceSource).toBe("IN_CLOUD");
   });
 
-  it("first IN_CLOUD contributes nothing, second ON_DEVICE contributes → ON_DEVICE", async () => {
-    mockState.generateContent
-      .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")],
-          "IN_CLOUD",
-        ),
-      )
-      .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [validMath("ai-4", 1), validMath("ai-5", 2), validMath("ai-6", 3)],
-          "ON_DEVICE",
-        ),
-      );
-    const set = await generateQuestions("matematika", 3, "tryout");
-    expect(aiCount(set)).toBe(3);
-    expect(set.fromBank).toBe(0);
-    expect(set.inferenceSource).toBe("ON_DEVICE");
-  });
-
   it("both batches contribute nothing → bank fills all, no AI source shown", async () => {
-    mockState.generateContent
+    mockState.route
       .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")],
-          "ON_DEVICE",
-        ),
+        routeResponse([invalidMath("ai-1"), invalidMath("ai-2"), invalidMath("ai-3")]),
       )
       .mockResolvedValueOnce(
-        aiResponseWithSource(
-          [invalidMath("ai-4"), invalidMath("ai-5"), invalidMath("ai-6")],
-          "IN_CLOUD",
-        ),
+        routeResponse([invalidMath("ai-4"), invalidMath("ai-5"), invalidMath("ai-6")]),
       );
     const set = await generateQuestions("matematika", 3, "tryout");
     expect(aiCount(set)).toBe(0);
