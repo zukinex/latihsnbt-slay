@@ -4,7 +4,7 @@
 // (src/app/api/generate-questions-groq, the fork's own free Groq key
 // GROQ_API_KEY, server env); on any failure it tries the Gemini route
 // (src/app/api/generate-questions, GEMINI_API_KEY, hydrogen) with only
-// the time left of one 20s chain deadline; if both fail, the caller
+// the time left of one 10s chain deadline; if both fail, the caller
 // falls back to the Verified Question Bank. The fork does NOT use
 // Firebase AI Logic: that project enforces App Check (a non-browser
 // call has no valid token, so every call 401s) and shares its quota
@@ -113,20 +113,21 @@ export const AI_BATCH_BUDGET_MS = 90_000;
 
 /**
  * Total deadline for one Groq→Gemini chain attempt (user decision
- * 2026-12-01): 20 seconds for both legs combined, measured from the
- * attempt's start. Groq runs first; Gemini gets only the time left of
- * the 20s. If both legs fail — or the deadline fires — the caller falls
- * back to the Verified Question Bank, exactly as before.
+ * 2026-12-02, tightened from 20s): 10 seconds for both legs combined,
+ * measured from the attempt's start. Groq runs first; Gemini gets only
+ * the time left of the 10s. If both legs fail — or the deadline fires —
+ * the caller falls back to the Verified Question Bank, exactly as
+ * before.
  *
  * Honest caveat: a healthy Gemini needs ~25s for 3 questions (27 Nov,
- * via Firebase), so in the ~15s window left after a fast Groq failure
- * it rarely answers; in practice the chain is Groq plus the bank, with
- * a narrow Gemini window. The deadline is per generation batch (first
- * batch and the one regeneration each get their own 20s), so the worst
- * case for one generateQuestions call is 40s of AI time, still inside
- * the 90s batch budget.
+ * via Firebase), so in the ~9s window left after a fast Groq failure
+ * it almost never answers; in practice the chain is Groq plus the bank,
+ * with a very narrow Gemini window. The deadline is per generation
+ * batch (first batch and the one regeneration each get their own 10s),
+ * so the worst case for one generateQuestions call is 20s of AI time,
+ * still inside the 90s batch budget.
  */
-export const AI_CHAIN_TIMEOUT_MS = 20_000;
+export const AI_CHAIN_TIMEOUT_MS = 10_000;
 
 /**
  * True when the error is an HTTP 500/503 from the AI backend (transient
@@ -484,7 +485,7 @@ export function buildQuestionPrompt(subtest: SubtestId, batchCount: number, topi
  *      validator can never return VALID for them, so two generation calls
  *      would be wasted. They are served straight from the Verified Bank
  *      (bankOnly: true, no AI call, inferenceSource null).
- *   1. Generate one batch through the Groq→Gemini chain (20s total
+ *   1. Generate one batch through the Groq→Gemini chain (10s total
  *      per attempt: Groq first, Gemini only with the time left), parse
  *      it, and validate every question with the deterministic validator.
  *      Only VALID questions are kept (marked `verified: true`,

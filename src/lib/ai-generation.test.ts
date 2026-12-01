@@ -49,7 +49,7 @@ const localStore = new Map<string, string>();
   },
 };
 
-import { generateQuestions } from "./ai";
+import { AI_CHAIN_TIMEOUT_MS, generateQuestions } from "./ai";
 import { sessionInferenceSource } from "./logic";
 import type { Question } from "./types";
 import { getBankStats } from "./verified-bank";
@@ -384,10 +384,13 @@ describe("generateQuestions — cloud-only transport (SLAY fork)", () => {
   });
 });
 
-describe("generateQuestions — Groq→Gemini fallback chain (20s total)", () => {
+describe("generateQuestions — Groq→Gemini fallback chain (10s total)", () => {
   // One generation attempt tries Groq first, then Gemini with only the
-  // time left of a 20s chain deadline; if both fail, the Verified Bank
+  // time left of a 10s chain deadline; if both fail, the Verified Bank
   // fills in. The validator still gates everything the chain returns.
+  it("pins the production chain deadline at 10 seconds", () => {
+    expect(AI_CHAIN_TIMEOUT_MS).toBe(10_000);
+  });
   it("falls through to Gemini when Groq fails, and keeps Gemini's valid questions", async () => {
     mockState.route.mockImplementation(async (url: unknown) => {
       if (String(url).includes("generate-questions-groq")) {
@@ -428,6 +431,28 @@ describe("generateQuestions — Groq→Gemini fallback chain (20s total)", () =>
     expect(mockState.route).toHaveBeenCalledTimes(1);
     expect(mockState.models).toEqual(["openai/gpt-oss-20b"]);
   });
+
+  it("aborts a hanging Groq call at the 10s production deadline (no hook override)", async () => {
+    mockState.route.mockImplementation(async (_url: unknown, init?: unknown) => {
+      const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+      return hangingRoute(signal);
+    });
+    const start = Date.now();
+    // No chainTimeoutMs override: the production default (10s) applies.
+    const set = await generateQuestions("matematika", 3, "tryout");
+    const elapsed = Date.now() - start;
+    // The 10s deadline ends it — not the old 20s, and not the 60s
+    // per-attempt timeout. Lower bound allows for timer slack.
+    expect(elapsed).toBeGreaterThanOrEqual(9000);
+    expect(elapsed).toBeLessThan(15000);
+    expect(set.questions).toHaveLength(3);
+    expect(set.fromBank).toBe(3);
+    expect(set.generationFailed).toBe(true);
+    expect(mockState.route).toHaveBeenCalledTimes(1);
+    expect(mockState.models).toEqual(["openai/gpt-oss-20b"]);
+    // The production deadline is 10s, past vitest's 5s default test
+    // timeout, so this test carries its own 15s timeout.
+  }, 15_000);
 
   it("gives Gemini only the time left: a hanging Gemini is aborted at the chain deadline", async () => {
     mockState.route.mockImplementation(async (url: unknown, init?: unknown) => {

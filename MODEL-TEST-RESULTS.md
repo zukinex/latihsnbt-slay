@@ -301,6 +301,11 @@ key stays as a spare for the alternative route.
 
 ## 11. Fallback chain Groq → Gemini → bank, 20s total (1 Dec 2026 ~00:00 WIB)
 
+> SUPERSEDED 2026-12-02: the chain budget was tightened to **10s total**
+> per user decision (see §12). This section is the historical record of
+> the 20s chain as tested; the numbers below were measured under the
+> 20s budget and are kept unchanged.
+
 User decision 2026-12-01: the fork should switch providers
 automatically instead of serving bank questions the moment Groq fails.
 Total budget for Groq+Gemini is 20 seconds per generation batch.
@@ -363,3 +368,53 @@ was genuinely attempted live in S2 (not just in mocks).
   in the chain.
 - Total live generate calls today: **25** (Run 2: 6, Run 3: 9, Run 4:
   7, chain live: 3).
+
+## 12. Chain budget tightened 20s → 10s total (2 Dec 2026 ~00:15 WIB)
+
+User decision 2026-12-02 ("batesi 10 detik aja bro untuk kedua model"):
+the whole Groq+Gemini chain now has **10 seconds** per generation
+batch, down from 20s.
+
+**What changed:** `AI_CHAIN_TIMEOUT_MS` 20_000 → 10_000 in
+`src/lib/ai.ts` (JSDoc + header comment updated; worst case per
+`generateQuestions` call is now 20s of AI time — first batch + one
+regeneration — still inside the 90s batch budget). Two new tests in
+`src/lib/ai-generation.test.ts`: the constant is pinned at 10_000,
+and a hanging-Groq test with NO hook override proves the production
+default aborts at ~10s (elapsed 9–15s, then bank). The live harness
+`~/workspace/slay-harness/chain_live.py` now uses `CHAIN_TIMEOUT_S =
+10.0`. The validator (`validation.ts`) is UNCHANGED.
+
+**Verification:** 235/235 unit tests pass (233 + 2 new), `tsc
+--noEmit` clean, `next build` succeeds (both routes dynamic).
+
+**Live re-test of the chain under 10s** (same harness, same product
+prompt — 5 soal matematika — scored with the product validator;
+outputs `chain10_s1/s2/s3_*`):
+
+| Scenario | What happened | Total |
+|---|---|---|
+| S1 normal: Groq gpt-oss-20b | Answered 200 in 3.3s (json mode, 1 attempt); 5 parsed, **1/5 valid** (2 invalid key-explanation-mismatch, 2 inconclusive correctness-unverifiable) | 3.3s |
+| S2 fallback: Groq forced fail (invalid model) → Gemini hydrogen | Groq 404 model_not_found in 0.6s → Gemini attempted with the remaining ~9.4s → 503 "high demand" in 5.5s → bank | 6.1s |
+| S3 both fail: Groq invalid model + Gemini invalid model | Groq 404 in 0.6s → Gemini 404 in 0.5s → bank (no AI text) | 1.1s |
+
+All three totals are inside the 10s chain budget. The fallback leg
+was genuinely attempted live in S2 (not just in mocks).
+
+**Honest caveats:**
+
+- S1's 1/5 joins Run 4's 3/5 and the 20s chain run's 0/5 for the
+  same model and the same prompt: three batches, 3/5, 0/5, 1/5 —
+  small-sample variance (n=5) is now confirmed across runs. The 60%
+  point estimate is noisy; what the chain guarantees is availability
+  (an answer in seconds), not a valid question every batch — the
+  validator still decides what reaches the student.
+- The Gemini window is now very narrow by design: after a fast Groq
+  failure (~0.6s) Gemini gets ~9.4s, but a healthy Gemini needs ~25s
+  for 3 questions (27 Nov, Firebase), so it almost never finishes in
+  time even when it is not overloaded — and tonight it 503s in ~5.5s
+  anyway. In practice the chain is Groq plus the bank, with a very
+  narrow Gemini window. That matches the user's 10s decision, not a
+  defect in the chain.
+- Total live generate calls today: **28** (Run 2: 6, Run 3: 9, Run 4:
+  7, chain live 20s: 3, chain live 10s: 3).
