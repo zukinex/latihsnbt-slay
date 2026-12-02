@@ -418,3 +418,58 @@ was genuinely attempted live in S2 (not just in mocks).
   defect in the chain.
 - Total live generate calls today: **28** (Run 2: 6, Run 3: 9, Run 4:
   7, chain live 20s: 3, chain live 10s: 3).
+
+## 13. Run 5 — morning retest (2 Dec 2026 ~08:05–08:20 WIB)
+
+**Test protocol:** same as Runs 2–4 — the EXACT product prompt
+(`buildQuestionPrompt`, matematika, 5 soal, subtopics from `SUBTESTS`)
++ the EXACT response schema (`QUESTION_JSON_SCHEMA`), 60s per-attempt
+timeout, app retry policy (500/503 retried max 3x, backoff 2s/4s;
+timeout and 429 never retried), ~13s pacing between models, stop on
+429. Harness (persistent): `~/workspace/slay-harness/` —
+`call_model.py` (Gemini) + `call_groq.py` (Groq) + `score.mjs`
+(product parser + validator). Outputs `run5_*`.
+
+**Result: the morning window did NOT clear the Gemini overload —
+but two flash models answered for the first time.**
+
+| Model | Latency | Parsed | Valid | Notes |
+|---|---|---|---|---|
+| `gemini-4-hydrogen` | — | 0 | — | 503 "high demand" ×2 (3.5s, 1.9s), then socket timeout (60.3s) |
+| `gemini-3.5-flash` | 15.1s (1st attempt) | 5 | **2/5 (40%)** | 2 invalid (key-explanation-mismatch); 1 inconclusive (numeric-unverifiable) |
+| `gemini-3.6-flash` | 12.7s (1st attempt) | 5 | **2/5 (40%)** | 2 invalid (key-explanation-mismatch); 1 inconclusive (ambiguous-conclusion) |
+| `gemini-3.7-flash` | — | 0 | — | 503 "high demand" ×3 (8.0s, 9.5s, 1.7s) |
+| `openai/gpt-oss-20b` (Groq) | 4.8s (1st attempt, json mode) | 4 | **1/4 (25%)** | Returned only 4 questions; 1 invalid (key-explanation-mismatch); 2 inconclusive (correctness-unverifiable) |
+
+**Reading:**
+
+- Hydrogen and 3.7-flash are still overloaded at 08:00 WIB — the
+  morning window is not a reliable non-overload window for them. No
+  valid-rate data for either, same as Runs 2–3.
+- 3.5- and 3.6-flash answered on the first attempt (12.7–15.1s) and
+  both scored 2/5. That is the first Gemini valid-rate data of the
+  whole series — but n=5 each, so it is a noisy point estimate, not a
+  ranking.
+- gpt-oss-20b's fourth batch (1/4) joins 3/5, 0/5, 1/5: cumulative
+  **5/19 (~26%)** across four batches. The Run 4 "60%" was indeed a
+  noisy estimate, as warned. 20b still answers every time, in seconds,
+  and in json mode on the first attempt this run.
+- **Chain-budget consequence:** both flash models answered in
+  12.7–15.1s — slower than the 10s chain budget (§12). Even when
+  Gemini is healthy, a Gemini leg inside the chain would be aborted
+  at 10s before answering. In practice the chain stays Groq + bank;
+  Gemini cannot serve as a live fallback leg under a 10s budget.
+- No 429 appeared for any model: no quota was hit; the blocker
+  remains overload (Gemini) or quality variance (all models).
+
+**Recommendation: keep `openai/gpt-oss-20b` as the default.** No
+model beat it decisively: 3.5/3.6-flash at 2/5 (n=5) do not clear
+20b's cumulative 5/19 given the noise, and they are 3x slower
+(12.7–15.1s vs 4.8s) and unusable inside the 10s chain. Hydrogen
+has no valid-rate data at all after 9 failed calls across Runs 2,
+3 and 5. No code or default change was made in this run — measuring
+only, per the task.
+
+**Total live generate calls: 37** (previous 28 + Run 5: 9 — hydrogen
+3, 3.5-flash 1, 3.6-flash 1, 3.7-flash 3, gpt-oss-20b 1). All failed
+Gemini calls consumed no successful generations.

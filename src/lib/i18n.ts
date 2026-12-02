@@ -63,8 +63,8 @@ const STRINGS = {
   "loading.makingDrill": { id: "Membuat {0} soal drill…", en: "Making {0} drill questions…" },
   "loading.makingTryout": { id: "Membuat {0} soal tryout…", en: "Making {0} tryout questions…" },
   "loading.liveLine": {
-    id: "Soal dibuat live oleh AI lewat Firebase AI Logic.",
-    en: "Questions are generated live by AI through Firebase AI Logic.",
+    id: "Soal dibuat live oleh AI — Groq dan Gemini.",
+    en: "Questions are generated live by AI — Groq and Gemini.",
   },
   "loading.sampleLine": {
     id: "Soal dibuat dari bank soal contoh.",
@@ -107,15 +107,15 @@ const STRINGS = {
     id: "Dibuat untuk pelajar Indonesia yang bersiap menghadapi SNBT — ujian masuk perguruan tinggi negeri.",
     en: "Built for Indonesian students preparing for SNBT, the national university entrance exam.",
   },
-  "home.notConfiguredTitle": { id: "Firebase belum dikonfigurasi.", en: "Firebase is not configured." },
+  "home.notConfiguredTitle": { id: "AI belum dikonfigurasi.", en: "AI is not configured." },
   "home.notConfiguredBody": {
-    id: "App memakai soal contoh (ditulis tangan, diberi label “Soal contoh”) supaya alurnya tetap bisa dicoba. Untuk soal yang dibuat AI, hubungkan project Firebase — lihat README.",
-    en: "The app uses sample questions (hand-written, labelled “Sample question”) so the flow can still be tried. For AI-generated questions, connect a Firebase project — see the README.",
+    id: "App memakai soal contoh (ditulis tangan, diberi label “Soal contoh”) supaya alurnya tetap bisa dicoba. Untuk soal yang dibuat AI, atur GROQ_API_KEY dan GEMINI_API_KEY di Vercel — lihat README.",
+    en: "The app uses sample questions (hand-written, labelled “Sample question”) so the flow can still be tried. For AI-generated questions, set GROQ_API_KEY and GEMINI_API_KEY in Vercel — see the README.",
   },
   "home.aiActiveTitle": { id: "AI aktif:", en: "AI is on:" },
   "home.aiActiveBody": {
-    id: "soal dibuat live oleh Gemini lewat Firebase AI Logic (hybrid: on-device bila tersedia, cloud bila tidak).",
-    en: "questions are generated live by Gemini through Firebase AI Logic (hybrid: on-device when available, cloud when not).",
+    id: "soal dibuat live oleh Groq dan Gemini, setiap soal lolos validasi otomatis.",
+    en: "questions are generated live by Groq and Gemini, and every question passes automatic validation.",
   },
   "home.modeDrill": { id: "Drill Cepat", en: "Quick Drill" },
   "home.modeTryout": { id: "Tryout", en: "Tryout" },
